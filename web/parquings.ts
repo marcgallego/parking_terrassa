@@ -3,6 +3,7 @@
  * servei municipal: estat de tots els pàrquings que publiquen l'ocupació, mapa,
  * evolució i dades obertes.
  */
+import L from "leaflet";
 import type uPlot from "uplot";
 import { getJson } from "./api";
 import type { CityDaySeriesResponse, CityHourlyRecord, CityLatestParking, CityLatestResponse, DayCount } from "./api";
@@ -66,96 +67,150 @@ function renderStats(l: CityLatestResponse): void {
 
 // ----- mapa ------------------------------------------------------------------
 /**
- * Mapa esquemàtic: els pàrquings a la seva posició (projecció equirectangular,
- * que en 3 km no deforma res que es vegi), sense fons de carrers. La mida del
- * cercle és la capacitat i el color, l'ocupació, amb la mateixa rampa que el
- * patró setmanal de /saba. El marc s'ajusta als pàrquings amb dades; els que
- * no en publiquen hi surten com a punts buits si hi cauen a dins (la llista
- * completa és més avall).
+ * Mapa amb carrers (Leaflet, amb el fons de l'ICGC). Cada
+ * pàrquing amb dades és un cercle: la mida, les places que té; el color,
+ * l'ocupació, amb la mateixa rampa que el patró setmanal de /saba. Els que
+ * l'Ajuntament llista sense dades hi surten com a punts buits.
+ *
+ * Les etiquetes (nom i places lliures) es col·loquen a cada zoom: per a cada
+ * pàrquing es proven unes quantes posicions al voltant del cercle i es queda
+ * la primera que no trepitja cap cercle, cap punt ni cap etiqueta ja posada.
+ * Si no n'hi cap cap, el cercle porta un número i el nom va a la llegenda de
+ * sota; en apropar-s'hi, hi acaben cabent totes.
  */
-function renderMap(l: CityLatestResponse): void {
-  const host = $("#map");
-  const live = l.parkings.filter((p) => p.live && p.capacity && p.available !== null);
-  const frame = live.length >= 2 ? live : l.parkings;
-  if (!frame.length) { host.innerHTML = `<p class="chart-empty" style="height:200px">Encara no hi ha cap pàrquing a la fitxa</p>`; return; }
-  const lat0 = frame.reduce((a, p) => a + p.lat, 0) / frame.length;
-  const k = Math.cos((lat0 * Math.PI) / 180);
-  const fx = frame.map((p) => p.lon * k), fy = frame.map((p) => p.lat);
-  const minX = Math.min(...fx), maxX = Math.max(...fx), minY = Math.min(...fy), maxY = Math.max(...fy);
-  // Es dibuixa a l'amplada real, perquè el text tingui la mida de debò també al telèfon.
-  const W = Math.max(280, Math.round(host.clientWidth || 1000));
-  const small = W < 600;
-  const PAD = small ? 52 : 90;
-  const scale = (W - 2 * PAD) / Math.max(maxX - minX, maxY - minY, 1e-6);
-  const H = Math.round((maxY - minY) * scale + 2 * PAD);
-  const pos = (p: CityLatestParking): [number, number] => [PAD + (p.lon * k - minX) * scale, H - PAD - (p.lat - minY) * scale];
-  const inside = ([x, y]: [number, number]): boolean => x >= 8 && x <= W - 8 && y >= 8 && y <= H - 8;
-  const maxCap = Math.max(1, ...live.map((p) => p.capacity ?? 0));
-  const rMin = small ? 7 : 12, rSpan = small ? 16 : 30;
-  const radius = (p: CityLatestParking): number => rMin + rSpan * Math.sqrt((p.capacity ?? 0) / maxCap);
-  const surface = cssVar("--surface-1");
-  const fs = small ? 13 : 15, vs = small ? 12 : 13;
-  const measure = textMeasurer();
+/**
+ * Fons de l'ICGC (mapa base estàndard en gris): servei públic, sense clau, i
+ * amb la toponímia en català. Per al tema fosc no n'hi ha versió pròpia: el
+ * CSS l'inverteix (`.map.dark .leaflet-tile-pane`).
+ */
+const TILE_URL = "https://geoserveis.icgc.cat/servei/catalunya/mapa-base/wmts/estandard-gris/MON3857NW/{z}/{x}/{y}.png";
+const TILE_ATTRIBUTION =
+  '&copy; <a href="https://www.icgc.cat/" rel="noopener">ICGC</a> &copy; <a href="https://www.openstreetmap.org/copyright" rel="noopener">OpenStreetMap</a>';
 
-  let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Mapa dels pàrquings públics de Terrassa amb l'ocupació actual" style="--lbl:${fs}px;--val:${vs}px">`;
-  for (const p of l.parkings) {
-    if (live.includes(p)) continue;
-    const xy = pos(p);
-    if (!inside(xy)) continue;
-    svg += `<g class="pin is-off" data-code="${p.code}"><circle cx="${xy[0].toFixed(1)}" cy="${xy[1].toFixed(1)}" r="12" fill="transparent"/><circle cx="${xy[0].toFixed(1)}" cy="${xy[1].toFixed(1)}" r="4" class="off"/></g>`;
+let map: L.Map | null = null;
+let tiles: L.TileLayer | null = null;
+let markers: L.LayerGroup | null = null;
+/** El marc inicial es fixa un sol cop: els refrescos de cada minut no han de moure el mapa a qui l'està mirant. */
+let fitted = false;
+
+const isDark = (): boolean => getComputedStyle(document.documentElement).colorScheme.includes("dark");
+
+function ensureMap(): L.Map {
+  if (map) return map;
+  const m = L.map($("#map"), {
+    scrollWheelZoom: false, // la roda és per desplaçar la pàgina; per fer zoom, els botons o pessigar
+    zoomSnap: 1, // amb zooms fraccionats, entre rajola i rajola hi queden ratlles
+    attributionControl: true,
+  });
+  m.attributionControl.setPrefix(false);
+  m.on("zoomend", () => { if (latest) drawMarkers(latest); });
+  new ResizeObserver(() => { m.invalidateSize(); }).observe($("#map"));
+  map = m;
+  return m;
+}
+
+function syncTiles(m: L.Map): void {
+  tiles ??= L.tileLayer(TILE_URL, { attribution: TILE_ATTRIBUTION, maxZoom: 19, minZoom: 11, opacity: 0.75 }).addTo(m);
+  $("#map").classList.toggle("dark", isDark());
+}
+
+function popupHtml(p: CityLatestParking): string {
+  let html = `<b>${esc(displayName(p))}</b>`;
+  if (p.live && p.available !== null && p.capacity !== null) {
+    html += tipRow("places lliures", `${p.available} de ${p.capacity}`);
+    html += tipRow("ocupació", `${pct1(p.occupancy_pct ?? 0)} %`);
+    if (p.timestamp_utc) html += tipRow("mesura", fmtTime.format(new Date(p.timestamp_utc)));
+  } else {
+    html += `<div class="row">${p.timestamp_utc ? `Última mesura: ${esc(fmtDayTime.format(new Date(p.timestamp_utc)))}` : "L'Ajuntament el llista, però no en publica l'ocupació"}</div>`;
   }
-  // Etiquetes: per a cada pàrquing es proven unes quantes posicions al voltant
-  // del cercle i es queda la primera que no trepitja cap cercle, cap punt ni
-  // cap etiqueta ja posada. Els grans primer. Si no n'hi cap cap, l'etiqueta es
-  // deixa: el nom surt a l'etiqueta del cursor i a les fitxes de sota.
+  return html;
+}
+
+function renderMap(l: CityLatestResponse): void {
+  const live = l.parkings.filter((p) => p.live && p.capacity && p.available !== null);
+  const m = ensureMap();
+  syncTiles(m);
+  if (!fitted) {
+    const frame = live.length >= 2 ? live : l.parkings;
+    if (frame.length) {
+      m.fitBounds(L.latLngBounds(frame.map((p) => [p.lat, p.lon] as L.LatLngTuple)), { padding: [36, 36], maxZoom: 17 });
+      fitted = true;
+    }
+  }
+  drawMarkers(l);
+}
+
+function drawMarkers(l: CityLatestResponse): void {
+  const m = map;
+  if (!m) return;
+  markers?.remove();
+  const group = L.layerGroup().addTo(m);
+  markers = group;
+  const live = l.parkings.filter((p) => p.live && p.capacity && p.available !== null);
+  const off = l.parkings.filter((p) => !live.includes(p));
+  const small = m.getSize().x < 600;
+  const maxCap = Math.max(1, ...live.map((p) => p.capacity ?? 0));
+  const radius = (p: CityLatestParking): number => (small ? 7 : 9) + (small ? 11 : 15) * Math.sqrt((p.capacity ?? 0) / maxCap);
+  const surface = cssVar("--surface-1");
+  const muted = cssVar("--text-muted");
+
+  for (const p of off) {
+    L.circleMarker([p.lat, p.lon], { radius: 5, color: muted, weight: 2, fillColor: surface, fillOpacity: 1 })
+      .bindPopup(popupHtml(p), { className: "map-popup" })
+      .addTo(group);
+  }
+
+  // Col·locació de les etiquetes, en píxels del mapa al zoom actual.
   type Box = [number, number, number, number];
-  const circles = live.map((p): Box => { const [x, y] = pos(p), r = radius(p) + 2; return [x - r, y - r, x + r, y + r]; });
-  const dots = l.parkings.filter((p) => !live.includes(p)).map((p): Box => { const [x, y] = pos(p); return [x - 5, y - 5, x + 5, y + 5]; });
+  type Dir = "top" | "bottom" | "right" | "left";
+  const at = (p: CityLatestParking): L.Point => m.latLngToContainerPoint([p.lat, p.lon]);
+  const circles = live.map((p): Box => { const c = at(p), r = radius(p) + 2; return [c.x - r, c.y - r, c.x + r, c.y + r]; });
+  const dots = off.map((p): Box => { const c = at(p); return [c.x - 6, c.y - 6, c.x + 6, c.y + 6]; });
   const placed: Box[] = [];
   const hit = (a: Box, b: Box): boolean => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+  const size = m.getSize();
+  const measure = textMeasurer();
+  const fs = small ? 12 : 13;
   const order = [...live].sort((a, b) => (b.capacity ?? 0) - (a.capacity ?? 0));
-  let labels = "";
-  /** Pàrquings sense etiqueta al mapa: hi porten un número, i van a la llegenda de sota. */
   const keyed: CityLatestParking[] = [];
+  const labelDir = new Map<number, Dir>();
   for (const p of order) {
-    const [x, y] = pos(p), r = radius(p);
-    const name = p.name, val = `${p.available} lliures`;
-    const w = Math.max(measure(name, `600 ${fs}px`), measure(val, `${vs}px`)) + 6, h = fs + vs + 8;
-    const g = 6, d = r * 0.72;
-    type Cand = [number, number, "middle" | "start" | "end"];
-    const cands: Cand[] = [
-      [x, y - r - g - h, "middle"], [x, y + r + g, "middle"],
-      [x + r + g, y - h / 2, "start"], [x - r - g, y - h / 2, "end"],
-      [x + d + g, y - d - h, "start"], [x - d - g, y - d - h, "end"],
-      [x + d + g, y + d, "start"], [x - d - g, y + d, "end"],
+    const c = at(p), r = radius(p);
+    const w = Math.max(measure(p.name, `600 ${fs}px`), measure(`${p.available} lliures`, `${fs - 1}px`)) + 14;
+    const h = 2 * fs + 12, g = 4;
+    const cands: [Dir, Box][] = [
+      ["top", [c.x - w / 2, c.y - r - g - h, c.x + w / 2, c.y - r - g]],
+      ["bottom", [c.x - w / 2, c.y + r + g, c.x + w / 2, c.y + r + g + h]],
+      ["right", [c.x + r + g, c.y - h / 2, c.x + r + g + w, c.y + h / 2]],
+      ["left", [c.x - r - g - w, c.y - h / 2, c.x - r - g, c.y + h / 2]],
     ];
-    const boxOf = ([cx, cy, a]: Cand): Box => {
-      const left = a === "middle" ? cx - w / 2 : a === "start" ? cx : cx - w;
-      return [left, cy, left + w, cy + h];
-    };
     const own = circles[live.indexOf(p)];
-    const ok = (c: Cand): boolean => {
-      const bx = boxOf(c);
-      return bx[0] >= 2 && bx[2] <= W - 2 && bx[1] >= 2 && bx[3] <= H - 2
-        && !placed.some((q) => hit(bx, q)) && !circles.some((q) => q !== own && hit(bx, q)) && !dots.some((q) => hit(bx, q));
-    };
-    const c = cands.find(ok);
-    if (!c) { keyed.push(p); continue; }
-    placed.push(boxOf(c));
-    labels += `<text x="${c[0].toFixed(1)}" y="${(c[1] + fs).toFixed(1)}" class="lbl" text-anchor="${c[2]}">${esc(name)}</text>`;
-    labels += `<text x="${c[0].toFixed(1)}" y="${(c[1] + fs + vs + 4).toFixed(1)}" class="val" text-anchor="${c[2]}">${esc(val)}</text>`;
+    const found = cands.find(([, bx]) =>
+      bx[0] >= 0 && bx[2] <= size.x && bx[1] >= 0 && bx[3] <= size.y
+      && !placed.some((q) => hit(bx, q)) && !circles.some((q) => q !== own && hit(bx, q)) && !dots.some((q) => hit(bx, q)));
+    if (found) { placed.push(found[1]); labelDir.set(p.code, found[0]); } else keyed.push(p);
   }
+
   for (const p of order) {
-    const [x, y] = pos(p), r = radius(p);
-    const t = (p.occupancy_pct ?? 0) / 100;
-    svg += `<g class="pin" data-code="${p.code}"><circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${(r + 6).toFixed(1)}" fill="transparent"/>`;
-    svg += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r.toFixed(1)}" fill="${seq(0.15 + 0.85 * t)}" stroke="${surface}" stroke-width="2"/>`;
+    const r = radius(p);
+    const mk = L.circleMarker([p.lat, p.lon], {
+      radius: r,
+      color: surface,
+      weight: 2,
+      fillColor: seq(0.15 + 0.85 * ((p.occupancy_pct ?? 0) / 100)),
+      fillOpacity: 0.95,
+    }).bindPopup(popupHtml(p), { className: "map-popup" });
+    const dir = labelDir.get(p.code);
     const n = keyed.indexOf(p);
-    if (n >= 0) svg += `<text x="${x.toFixed(1)}" y="${(y + 4.5).toFixed(1)}" class="num" text-anchor="middle">${n + 1}</text>`;
-    svg += "</g>";
+    if (dir) {
+      const off: Record<Dir, L.PointTuple> = { top: [0, -r - 2], bottom: [0, r + 2], right: [r + 2, 0], left: [-r - 2, 0] };
+      mk.bindTooltip(`<b>${esc(p.name)}</b><span>${p.available} lliures</span>`, { permanent: true, direction: dir, offset: off[dir], className: "map-label", interactive: false });
+    } else if (n >= 0) {
+      mk.bindTooltip(String(n + 1), { permanent: true, direction: "center", className: "map-num", interactive: false });
+    }
+    mk.addTo(group);
   }
   $("#map-key").innerHTML = keyed.map((p, i) => `<li><b>${i + 1}</b> ${esc(p.name)} · ${p.available} lliures</li>`).join("");
-  host.innerHTML = `${svg}${labels}</svg>`;
 }
 
 /** Amplada del text en píxels, amb la mateixa font que la pàgina. */
@@ -163,36 +218,10 @@ function textMeasurer(): (text: string, font: string) => number {
   const ctx = document.createElement("canvas").getContext("2d");
   const family = getComputedStyle(document.body).fontFamily;
   return (text, font) => {
-    if (!ctx) return text.length * 9;
+    if (!ctx) return text.length * 8;
     ctx.font = `${font} ${family}`;
     return ctx.measureText(text).width;
   };
-}
-
-// El mapa es dibuixa a l'amplada del contenidor: si canvia, es torna a dibuixar.
-let mapWidth = 0;
-new ResizeObserver(() => {
-  const w = Math.round($("#map").clientWidth);
-  if (w !== mapWidth) { mapWidth = w; if (latest) renderMap(latest); }
-}).observe($("#map"));
-
-function bindMapTooltip(): void {
-  const host = $("#map");
-  const show = (target: EventTarget | null, x: number, y: number): void => {
-    const g = (target as Element | null)?.closest<SVGGElement>(".pin");
-    const p = latest?.parkings.find((q) => String(q.code) === g?.dataset.code);
-    if (!p) { hideTip(); return; }
-    let html = `<b>${esc(displayName(p))}</b>`;
-    if (p.live && p.available !== null && p.capacity !== null) {
-      html += tipRow("places lliures", `${p.available} de ${p.capacity}`);
-      html += tipRow("ocupació", `${pct1(p.occupancy_pct ?? 0)} %`);
-      if (p.timestamp_utc) html += tipRow("mesura", fmtTime.format(new Date(p.timestamp_utc)));
-    } else html += p.timestamp_utc ? tipRow("última mesura", fmtDayTime.format(new Date(p.timestamp_utc))) : "L'Ajuntament el llista, però no en publica l'ocupació";
-    showTip(html, x, y);
-  };
-  host.addEventListener("mousemove", (ev) => { show(ev.target, ev.clientX, ev.clientY); });
-  host.addEventListener("mouseleave", hideTip);
-  host.addEventListener("pointerdown", (ev) => { if (ev.pointerType !== "mouse") show(ev.target, ev.clientX, ev.clientY); });
 }
 
 // ----- tiles -----------------------------------------------------------------
@@ -428,7 +457,6 @@ interval = chips<Interval>("interval", ["dia", "7", "30"], "dia", (v) => { inter
 metric = chips<Metric>("metric", ["lliures", "pct"], "lliures", (v) => { metric = v; renderChart(); });
 
 onThemeChange(renderAll);
-bindMapTooltip();
 renderChart();
 void refreshLatest();
 loadChart().catch(logErr);
