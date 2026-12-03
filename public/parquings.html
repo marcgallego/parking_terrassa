@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="ca">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pàrquings públics de Terrassa</title>
+<meta name="description" content="Places lliures, en temps real, de tots els pàrquings públics de Terrassa que publiquen l'ocupació: Plaça Vella, Raval de Montserrat, Dr. Robert, Vapor Gran, Vapor Ventalló, Sant Leopold i Av. Barcelona. Dades de l'Ajuntament de Terrassa.">
+<link rel="stylesheet" href="/build/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='18' fill='%232a78d6'/><text x='50' y='72' font-size='64' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='white'>P</text></svg>">
+<script type="module" src="/build/parquings.js"></script>
+</head>
+<body>
+<header class="top">
+  <div>
+    <a class="backlink" href="/">← Cal un altre pàrquing al centre?</a>
+    <h1 class="title"><span class="logo" aria-hidden="true">P</span>Pàrquings públics de Terrassa</h1>
+    <p class="sub">Places lliures de tots els pàrquings de la ciutat que publiquen l'ocupació, segons el servei de dades de trànsit de l'<a href="https://emap.terrassa.cat/transitTerrassa/parquings.asmx" rel="noopener">Ajuntament de Terrassa</a>, el mateix que alimenta els rètols de places lliures dels carrers.</p>
+  </div>
+  <p class="status" id="status"><span class="dot" aria-hidden="true"></span><span id="status-text">Carregant…</span></p>
+</header>
+
+<main>
+  <p class="notice" id="notice" role="status" hidden></p>
+
+  <section class="stats" id="stats" aria-label="Resum"></section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>On queden places</h2>
+        <p class="hint">Cada cercle és un pàrquing: la mida, les places que té; el color, com de ple està ara. Els punts buits són pàrquings que l'Ajuntament llista però de què no publica dades.</p>
+      </div>
+    </div>
+    <div class="map" id="map"></div>
+    <ol class="map-key" id="map-key"></ol>
+    <div class="ramp" aria-hidden="true"><span>buit</span><i></i><span>ple</span></div>
+  </section>
+
+  <section class="kpi" id="kpi" aria-label="Estat de cada pàrquing"></section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2 id="chart-title">Avui</h2>
+        <p class="hint" id="chart-hint"></p>
+      </div>
+      <div class="filters" role="group" aria-label="Interval">
+        <button class="chip" data-interval="dia">Un dia</button>
+        <button class="chip" data-interval="7">7 dies</button>
+        <button class="chip" data-interval="30">30 dies</button>
+      </div>
+    </div>
+    <div class="daynav" id="daynav" role="group" aria-label="Dia">
+      <button type="button" class="chip nav" id="prev" aria-label="Dia anterior">‹</button>
+      <input class="dayinput" type="date" id="date" aria-label="Dia que es mostra">
+      <button type="button" class="chip nav" id="next" aria-label="Dia següent">›</button>
+      <button type="button" class="chip" id="go-today">Avui</button>
+    </div>
+    <div class="filters metric" role="group" aria-label="Mesura">
+      <button class="chip" data-metric="lliures">Places lliures</button>
+      <button class="chip" data-metric="pct">% ocupació</button>
+    </div>
+    <div class="legend" id="legend" aria-label="Mostra o amaga pàrquings"></div>
+    <div class="chart" id="chart"></div>
+    <details class="tbl"><summary>Veure com a taula</summary><div class="tbl-wrap" id="table"></div></details>
+  </section>
+
+  <section class="card prose">
+    <h2>D'on surten les dades</h2>
+    <p>L'Ajuntament de Terrassa publica l'estat dels pàrquings públics de la ciutat en un servei obert, el mateix que fan servir els rètols que indiquen les places lliures. Cada minut es consulta i se'n desa cada mesura nova. L'Ajuntament n'actualitza cada pàrquing cada cinc minuts, aproximadament.</p>
+    <ul>
+      <li>Hi són els tres pàrquings de Saba que el projecte ja seguia des de <a href="https://www.saba.es/ca/parking-terrassa" rel="noopener">saba.es</a> (Plaça Vella, Dr. Robert i Raval de Montserrat, que Saba anomena Ajuntament-Mercat), amb les mateixes places lliures. El total de places, en canvi, és una mica més baix al servei municipal. L'<a href="/saba">historial d'abans</a> és el de saba.es.</li>
+      <li>L'Ajuntament llista també aquests pàrquings, però no en publica l'ocupació:</li>
+    </ul>
+    <ul class="plain" id="off-list"></ul>
+  </section>
+
+  <section class="card" id="data">
+    <div class="card-head"><h2>Dades obertes</h2></div>
+    <p>Una fila per pàrquing i mesura. Fitxers CSV amb capçalera, UTF-8, separats per comes. Llicència <a href="https://creativecommons.org/licenses/by/4.0/deed.ca" rel="license">CC BY 4.0</a>; font original Ajuntament de Terrassa.</p>
+    <div class="dl-grid">
+      <div>
+        <h3>Descàrregues</h3>
+        <ul class="links" id="downloads"></ul>
+        <p class="hint">Per dies: <code>/data/city/AAAA-MM-DD.csv</code> · per mesos: <code>/data/city/AAAA-MM.csv</code></p>
+      </div>
+      <div>
+        <h3>API (JSON, CORS obert)</h3>
+        <ul class="links">
+          <li><a href="/api/city/latest"><code>/api/city/latest</code></a> estat actual de cada pàrquing</li>
+          <li><a href="/api/city/day/" id="api-today"><code>/api/city/day/AAAA-MM-DD</code></a> mesures d'un dia</li>
+          <li><a href="/api/city/hourly?days=7"><code>/api/city/hourly?days=7</code></a> agregat horari (fins a 92 dies)</li>
+          <li><a href="/api/city/parkings"><code>/api/city/parkings</code></a> fitxa dels pàrquings</li>
+          <li><a href="/api/city/days"><code>/api/city/days</code></a> dies amb dades</li>
+          <li><a href="/api/status"><code>/api/status</code></a> estat de la captura</li>
+        </ul>
+      </div>
+    </div>
+    <h3>Columnes</h3>
+    <div class="tbl-wrap">
+    <table class="schema">
+      <thead><tr><th>columna</th><th>descripció</th></tr></thead>
+      <tbody>
+        <tr><td><code>timestamp_utc</code></td><td>instant de la mesura que publica l'Ajuntament, en UTC, amb segons</td></tr>
+        <tr><td><code>timestamp_local</code></td><td>el mateix instant en hora local (Europe/Madrid), ISO 8601</td></tr>
+        <tr><td><code>parking_code</code></td><td>codi del pàrquing al servei municipal</td></tr>
+        <tr><td><code>parking_slug</code></td><td>nom curt del pàrquing (<code>placa-vella</code>, <code>vapor-gran</code>…)</td></tr>
+        <tr><td><code>capacity</code></td><td>places totals publicades</td></tr>
+        <tr><td><code>available</code></td><td>places lliures</td></tr>
+        <tr><td><code>occupied</code></td><td>capacity − available</td></tr>
+        <tr><td><code>occupancy_pct</code></td><td>100 · occupied / capacity, una decimal</td></tr>
+        <tr><td><code>status</code></td><td>estat publicat (per exemple, <code>LIBRE</code>)</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <nav class="footer-nav" aria-label="Enllaços">
+    <a href="/">Cal un altre pàrquing al centre?</a>
+    <a href="/parquings" aria-current="page">Pàrquings públics</a>
+    <a href="/saba">Pàrquings Saba</a>
+    <a href="/parquings#data">Dades obertes</a>
+    <a href="https://github.com/marcgallego/parking_terrassa" rel="noopener">Codi font</a>
+  </nav>
+  <p>Fet per <a href="https://github.com/marcgallego" rel="author noopener">Marc Gállego Asín</a>. Projecte independent, sense relació amb l'Ajuntament de Terrassa ni amb Saba.</p>
+</footer>
+  <!-- 100% privacy-first analytics -->
+  <script data-collect-dnt="true" async src="https://scripts.simpleanalyticscdn.com/latest.js"></script>
+</body>
+</html>

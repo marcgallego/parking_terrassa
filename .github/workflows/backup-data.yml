@@ -1,7 +1,8 @@
-# Còpia diària de les dades fora de Cloudflare: cada matinada baixa el CSV
-# del dia anterior, el desa a la branca `data` d'aquest repositori i hi torna a
-# muntar el CSV del mes, que és el que serveix /data/AAAA-MM.csv. Si la branca
-# no existeix, la crea.
+# Còpia diària de les dades fora de Cloudflare: cada matinada baixa els CSV
+# del dia anterior —el de saba.es (/data/AAAA-MM-DD.csv) i el del servei
+# municipal (/data/city/AAAA-MM-DD.csv)—, els desa a la branca `data` d'aquest
+# repositori i hi torna a muntar el CSV del mes, que és el que serveixen
+# /data/AAAA-MM.csv i /data/city/AAAA-MM.csv. Si la branca no existeix, la crea.
 name: Còpia diària de les dades
 
 on:
@@ -50,9 +51,10 @@ jobs:
             cat > README.md <<'EOF'
           # Còpia diària de les dades
 
-          Aquesta branca només conté els CSV d'ocupació dels pàrquings Saba de Terrassa,
+          Aquesta branca només conté els CSV d'ocupació dels pàrquings de Terrassa,
           copiats cada matinada des de https://parking.terrassa.workers.dev per una GitHub Action.
-          Estructura: `data/AAAA/AAAA-MM-DD.csv`, un per dia, i `data/AAAA/AAAA-MM.csv`, el mes sencer.
+          Estructura: `data/AAAA/AAAA-MM-DD.csv`, un per dia, i `data/AAAA/AAAA-MM.csv`, el mes sencer
+          (pàrquings Saba, de saba.es); el mateix a `data/city/` per al servei municipal.
           Esquema i llicència (CC BY 4.0): vegeu la branca `main`.
           EOF
             git add README.md
@@ -77,6 +79,7 @@ jobs:
           [[ ! "$first" > "$last" ]] || { echo "::error::until ($last) és anterior a day ($first)"; exit 1; }
           # D'un dia que encara no s'ha acabat només se'n copiaria un tros.
           [[ "$last" < "$(TZ=Europe/Madrid date +%F)" ]] || { echo "::error::$last encara no s'ha acabat"; exit 1; }
+          city_failed=0
           d="$first"
           while [[ ! "$d" > "$last" ]]; do
             dir="data/${d:0:4}"
@@ -85,10 +88,25 @@ jobs:
             lines=$(wc -l < "$dir/$d.csv")
             echo "$d: $lines línies"
             if [ "$lines" -le 1 ]; then echo "::error::el CSV de $d no té dades"; exit 1; fi
+            # Servei municipal. Va a part i no fa fallar la còpia: els dies d'abans
+            # que es comencés a capturar no en tenen cap fila, i no s'hi desen.
+            cdir="data/city/${d:0:4}"
+            mkdir -p "$cdir"
+            if curl -fsS --retry 3 "https://parking.terrassa.workers.dev/data/city/$d.csv" -o "$cdir/$d.csv"; then
+              clines=$(wc -l < "$cdir/$d.csv")
+              echo "$d (municipal): $clines línies"
+              if [ "$clines" -le 1 ]; then echo "::warning::el CSV municipal de $d no té dades"; rm -f "$cdir/$d.csv"; fi
+            else
+              echo "::error::no s'ha pogut baixar el CSV municipal de $d"
+              rm -f "$cdir/$d.csv"
+              city_failed=1
+            fi
             d=$(date -u -d "$d + 1 day" +%F)
           done
           echo "FIRST_DAY=$first" >> "$GITHUB_ENV"
           echo "LAST_DAY=$last" >> "$GITHUB_ENV"
+          # Un error del municipal es fa notar al final, després de desar el que sí que s'ha baixat.
+          echo "CITY_FAILED=${city_failed:-0}" >> "$GITHUB_ENV"
 
       # El Worker no pot generar el CSV d'un mes sencer (~130.000 files): supera
       # els 10 ms de CPU del pla gratuït. Es munta aquí amb els CSV diaris, i
@@ -96,34 +114,50 @@ jobs:
       - name: Munta el CSV del mes
         run: |
           set -euo pipefail
-          header=$(head -n 1 "data/${LAST_DAY:0:4}/$LAST_DAY.csv")
-          # Cada mes que toca l'interval; en la còpia diària, només el d'ahir.
-          month="${FIRST_DAY:0:7}"
-          while [[ ! "$month" > "${LAST_DAY:0:7}" ]]; do
-            dir="data/${month:0:4}"
-            # Capçalera una sola vegada i els dies en ordre. El patró `-??` deixa
-            # fora el mateix fitxer del mes (AAAA-MM.csv).
-            files=("$dir/$month"-??.csv)
-            tmp=$(mktemp)
-            printf '%s\n' "$header" > "$tmp"
-            for f in "${files[@]}"; do
-              if [ "$(head -n 1 "$f")" != "$header" ]; then
-                echo "::error::$f té una capçalera diferent de la de $LAST_DAY.csv"
-                exit 1
+          # Munta els mesos de l'interval a partir dels CSV diaris de `root`
+          # (data per a saba.es, data/city per al servei municipal).
+          build_months() {
+            local root="$1"
+            local month="${FIRST_DAY:0:7}"
+            while [[ ! "$month" > "${LAST_DAY:0:7}" ]]; do
+              local dir="$root/${month:0:4}"
+              # El patró `-??` deixa fora el mateix fitxer del mes (AAAA-MM.csv).
+              local files=()
+              shopt -s nullglob
+              files=("$dir/$month"-??.csv)
+              shopt -u nullglob
+              if [ "${#files[@]}" -eq 0 ]; then
+                echo "$root $month: cap dia"
+                month=$(date -u -d "$month-01 + 1 month" +%Y-%m)
+                continue
               fi
-              tail -n +2 "$f" >> "$tmp"
+              local header
+              header=$(head -n 1 "${files[${#files[@]}-1]}")
+              local tmp
+              tmp=$(mktemp)
+              printf '%s\n' "$header" > "$tmp"
+              for f in "${files[@]}"; do
+                if [ "$(head -n 1 "$f")" != "$header" ]; then
+                  echo "::error::$f té una capçalera diferent de la resta del mes"
+                  exit 1
+                fi
+                tail -n +2 "$f" >> "$tmp"
+              done
+              mv "$tmp" "$dir/$month.csv"
+              echo "$root $month: ${#files[@]} dies, $(wc -l < "$dir/$month.csv") línies"
+              # Un dia sense còpia deixaria un forat al mes sense que res fallés.
+              local d last
+              d=$(basename "${files[0]}" .csv)
+              last=$(basename "${files[${#files[@]}-1]}" .csv)
+              while [ "$d" != "$last" ]; do
+                [ -f "$dir/$d.csv" ] || echo "::warning::falta $dir/$d.csv: $month.csv hi tindrà un forat"
+                d=$(date -u -d "$d + 1 day" +%F)
+              done
+              month=$(date -u -d "$month-01 + 1 month" +%Y-%m)
             done
-            mv "$tmp" "$dir/$month.csv"
-            echo "$month: ${#files[@]} dies, $(wc -l < "$dir/$month.csv") línies"
-            # Un dia sense còpia deixaria un forat al mes sense que res fallés.
-            d=$(basename "${files[0]}" .csv)
-            last=$(basename "${files[${#files[@]}-1]}" .csv)
-            while [ "$d" != "$last" ]; do
-              [ -f "$dir/$d.csv" ] || echo "::warning::falta $d.csv: $month.csv hi tindrà un forat"
-              d=$(date -u -d "$d + 1 day" +%F)
-            done
-            month=$(date -u -d "$month-01 + 1 month" +%Y-%m)
-          done
+          }
+          build_months data
+          build_months data/city
 
       - name: Commit i push
         run: |
@@ -135,3 +169,9 @@ jobs:
           # Sense --force: si algú ha tocat la branca mentrestant, el push falla
           # en lloc de trepitjar-la.
           git push origin HEAD:refs/heads/data
+
+      - name: Avisa si el CSV municipal no s'ha pogut copiar
+        if: ${{ env.CITY_FAILED == '1' }}
+        run: |
+          echo "::error::algun CSV municipal no s'ha pogut baixar; vegeu el pas de baixada"
+          exit 1

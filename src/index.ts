@@ -1,6 +1,10 @@
 /**
- * Ocupació dels pàrquings Saba de Terrassa
+ * Ocupació dels pàrquings públics de Terrassa
  * Cloudflare Worker: captura cada minut (cron), agregat horari, API oberta i dashboard.
+ *
+ * Dues fonts: el servei municipal (`src/city.ts`, la principal, amb tots els
+ * pàrquings que publiquen dades) i les fitxes de saba.es (aquest fitxer, els
+ * tres pàrquings Saba, que es capturen des d'abans i en tenen l'historial).
  */
 
 import type {
@@ -17,6 +21,17 @@ import type {
   Slug,
   StatusResponse,
 } from "../shared/api";
+import { aggregateCityHourly, handleCityApi, scrapeCity } from "./city";
+import {
+  DAYS_LISTED,
+  DEFAULT_DATA_MIRROR_URL,
+  DERIVED_FROM_HOURLY_TTL,
+  FETCH_TIMEOUT_MS,
+  HOURLY_CATCHUP_HOURS,
+  HOURLY_WINDOW_HOURS,
+  MONTH_CLOSED_AFTER_HOURS,
+  USER_AGENT,
+} from "./constants";
 
 /** Reexportat perquè el contracte de l'API es pugui importar des del Worker. */
 export type { OccupancyRecord } from "../shared/api";
@@ -34,9 +49,6 @@ export interface Env {
   DATA_MIRROR_URL?: string;
 }
 
-const USER_AGENT =
-  "parking-terrassa-dataset/1.0 (open parking occupancy dataset; Cloudflare Workers)";
-const FETCH_TIMEOUT_MS = 20_000;
 const SPARK_MINUTES = 180;
 const CRON_HOURLY = "7 * * * *";
 const ERROR_RETENTION_DAYS = 30;
@@ -52,29 +64,16 @@ const MISSING_AVAILABILITY_RETRY_MS = 5_000;
 /** Minuts sense cap lectura nova a partir dels quals la captura es considera aturada. */
 const STALE_ALERT_MINUTES = 15;
 /**
+ * El mateix per al servei municipal. Publica cada pàrquing cada cinc minuts i
+ * la captura el veu amb uns minuts de retard, de manera que la mesura més
+ * recent ja té, de normal, entre cinc i deu minuts.
+ */
+const CITY_STALE_ALERT_MINUTES = 25;
+/**
  * Lectures coincidents (de les últimes 24 h) necessàries per acceptar una
  * capacitat nova a la fitxa del pàrquing. Evita que un minut anòmal la canviï.
  */
 const CAPACITY_CONFIRM_READINGS = 60;
-/** Hores que es reagrupen a cada execució horària. */
-const HOURLY_WINDOW_HOURS = 3;
-/**
- * Hores que es reagrupen un cop al dia, per tapar els forats que hagi deixat
- * qualsevol aturada de menys de dos dies. És la consulta més cara del
- * manteniment (llegeix dos dies de lectures), i per això va un cop al dia.
- */
-const HOURLY_CATCHUP_HOURS = 48;
-/**
- * Vida a la cache dels endpoints que es calculen des de `hourly`
- * (`/api/hourly`, `/api/heatmap`, `/api/days`).
- *
- * `hourly` només es reescriu un cop per hora (el cron del minut 7), de manera
- * que qualsevol vida més curta que una hora no dona cap frescor: només fa
- * repetir la mateixa consulta a D1. Un quart d'hora deixa quatre oportunitats
- * de recollir cada agregat nou —marge de sobres si un cron s'endarrereix— i
- * costa una quarta part de lectures.
- */
-const DERIVED_FROM_HOURLY_TTL = 900;
 /**
  * Vida del tros tancat del dia en curs a la cache (vegeu `daySeries`). Com que
  * el tall va a la clau, cada hora n'estrena una entrada i la d'abans no es
@@ -98,42 +97,12 @@ const CLOSED_CHUNK_TTL = 7200;
  */
 const LATE_WRITE_GRACE_S = 300;
 /**
- * Dies que llista `/api/days`, i alhora l'acotament del recorregut de `hourly`.
- *
- * El `LIMIT` sol no evitava res: s'aplica després d'agrupar, així que la
- * consulta recorria `hourly` sencera (`SCAN`) i cada dia nou la feia una mica
- * més cara, per sempre. Acotar-la pel `hour_ts` —que és el primer camp de la
- * clau primària— la converteix en un recorregut de rang (`SEARCH`).
- *
- * El rang es demana amb un dia de marge i el dia del límit es descarta
- * explícitament pel `local_date`: com que el tall és un instant UTC i els dies
- * són locals, aquell dia hi entra a mitges i en sortiria el recompte curt. El
- * `LIMIT` sol no el tapa, perquè només el descartaria si a la finestra hi
- * hagués 401 dies amb dades. Amb el marge i el descart, els que es llisten són
- * sempre sencers.
- *
- * Amb dades seguides el resultat és idèntic al d'abans: els dies que en queden
- * fora són els que el `LIMIT` ja descartava. El que sí que canvia és què vol
- * dir el llistat si hi ha forats: passa a ser «els dies amb dades dels últims
- * 400» i no «els últims 400 dies amb dades».
- */
-const DAYS_LISTED = 400;
-/**
  * Vida a la cache de `/api/santroc`. No surt de `hourly` —llegeix
  * `daily_santroc` i, per al dia d'avui, els minuts en viu—, així que no pot
  * anar amb `DERIVED_FROM_HOURLY_TTL`. Deu minuts: el mínim de places lliures
  * d'un dia no es mou gaire, i el tros viu és el més car de la consulta.
  */
 const SANT_ROC_TTL = 600;
-/** Còpia pública de les dades (branca `data`), on la GitHub Action munta els CSV mensuals. */
-const DEFAULT_DATA_MIRROR_URL = "https://raw.githubusercontent.com/marcgallego/parking_terrassa/data/data";
-/**
- * Hores després de mitjanit a partir de les quals el mes anterior es dona per
- * tancat. La còpia del seu últim dia es fa a les 01:20 UTC (02:20 o 03:20 locals)
- * i GitHub Actions la pot endarrerir; abans d'això el fitxer mensual encara no
- * porta l'últim dia i no s'ha de guardar un dia sencer a la cache.
- */
-const MONTH_CLOSED_AFTER_HOURS = 12;
 
 /**
  * Pàrquings que es capturen. Es defineixen aquí (i no a D1) perquè la captura no
@@ -156,10 +125,10 @@ type SantRocThreshold = (typeof SANT_ROC_THRESHOLDS)[number];
 // Tipus de files de D1
 // ---------------------------------------------------------------------------
 
-interface ReadingRow {
+export interface ReadingRow<S extends string = Slug> {
   ts: number;
   parking_id: number;
-  slug: Slug;
+  slug: S;
   capacity: number;
   available: number;
 }
@@ -285,7 +254,7 @@ export function isoUtc(ts: number): string {
 }
 
 /** Minuts que l'hora local de `tz` va per davant d'UTC a l'instant `ts` (segons Unix). */
-function utcOffsetMinutes(ts: number, tz: string): number {
+export function utcOffsetMinutes(ts: number, tz: string): number {
   const p = localParts(new Date(ts * 1000), tz);
   const d = p.local_date;
   const localMinutes =
@@ -320,12 +289,18 @@ function cachedUtcOffsetMinutes(ts: number, tz: string): number {
 
 const pad2 = (n: number): string => String(n).padStart(2, "0");
 
+/**
+ * L'instant `ts` en hora local, ISO 8601 amb el desplaçament. Els segons hi
+ * surten tal com són: a les lectures de saba.es, truncades al minut, sempre
+ * :00; a les del servei municipal, els de la mesura.
+ */
 export function localIso(ts: number, tz: string): string {
   const off = cachedUtcOffsetMinutes(ts, tz);
   // Rellotge local expressat com si fos UTC: els getters UTC en donen els camps.
   const d = new Date((Math.floor(ts / 60) + off) * 60_000);
   const a = Math.abs(off);
-  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:00${off >= 0 ? "+" : "-"}${pad2(Math.floor(a / 60))}:${pad2(a % 60)}`;
+  const sec = ((Math.floor(ts) % 60) + 60) % 60;
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(sec)}${off >= 0 ? "+" : "-"}${pad2(Math.floor(a / 60))}:${pad2(a % 60)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -390,7 +365,7 @@ export function parseOccupancy(html: string): { capacity: number; available: num
   return { capacity, available };
 }
 
-async function fetchPage(url: string): Promise<string> {
+export async function fetchPage(url: string): Promise<string> {
   const res = await fetch(url, {
     headers: {
       "User-Agent": USER_AGENT,
@@ -404,7 +379,7 @@ async function fetchPage(url: string): Promise<string> {
   return res.text();
 }
 
-function errorMessage(e: unknown): string {
+export function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
@@ -578,8 +553,11 @@ async function checkHealth(env: Env, now: Date, { totals = false, html = false }
     env.DB.prepare("SELECT ts, parking_id, expected, observed FROM capacity_changes ORDER BY ts DESC LIMIT 20"),
     env.DB.prepare("SELECT id, capacity FROM parkings"),
   ];
+  stmts.push(env.DB.prepare("SELECT MAX(ts) AS ts FROM city_readings"));
   if (totals) stmts.push(env.DB.prepare("SELECT COUNT(*) AS n FROM readings"));
-  const [lastR, firstR, todayR, errs, caps, fitxa, totalR] = await env.DB.batch<Record<string, unknown>>(stmts);
+  const [lastR, firstR, todayR, errs, caps, fitxa, cityR, totalR] = await env.DB.batch<Record<string, unknown>>(stmts);
+  const cityTs = (cityR?.results[0] as { ts: number | null } | undefined)?.ts ?? null;
+  const cityStale = cityTs ? Math.max(0, Math.floor((nowTs - cityTs) / 60)) : null;
   const l = {
     ts: (lastR?.results[0] as { ts: number | null } | undefined)?.ts ?? null,
     first_ts: (firstR?.results[0] as { ts: number | null } | undefined)?.ts ?? null,
@@ -593,6 +571,8 @@ async function checkHealth(env: Env, now: Date, { totals = false, html = false }
   const issues: string[] = [];
   if (staleMinutes === null) issues.push("encara no hi ha cap lectura");
   else if (staleMinutes >= STALE_ALERT_MINUTES) issues.push(`fa ${staleMinutes} minuts que no s'escriu cap lectura`);
+  if (cityStale === null) issues.push("encara no hi ha cap lectura del servei municipal");
+  else if (cityStale >= CITY_STALE_ALERT_MINUTES) issues.push(`fa ${cityStale} minuts que el servei municipal no publica cap lectura nova`);
   const lastHourErrors = recent.filter((e) => e.ts >= nowTs - 3600).length;
   if (lastHourErrors > 0) issues.push(`${lastHourErrors} error(s) de captura a l'última hora`);
   // Discrepància d'estat, no esdeveniment: es compara la fitxa (ja reconciliada
@@ -613,6 +593,8 @@ async function checkHealth(env: Env, now: Date, { totals = false, html = false }
     stale_minutes: staleMinutes,
     readings_today: nToday,
     readings: n,
+    city_last_reading_utc: cityTs ? isoUtc(cityTs) : null,
+    city_stale_minutes: cityStale,
     recent_errors: recent.map((e) => ({ ...e, ts: isoUtc(e.ts), html: e.html ?? null })),
     recent_capacity_changes: capRows.map((c) => ({ ...c, ts: isoUtc(c.ts) })),
   };
@@ -648,6 +630,7 @@ async function sendAlert(env: Env, health: StatusResponse): Promise<void> {
 async function hourlyMaintenance(env: Env, now: Date): Promise<void> {
   const tz = env.LOCAL_TZ ?? "Europe/Madrid";
   await aggregateHourly(env, now);
+  await aggregateCityHourly(env, now);
   const hour = localParts(now, tz).local_hour;
   const dayBefore = (n: number): string => localParts(new Date(now.getTime() - n * 86_400_000), tz).local_date;
   if (hour >= 1 && hour <= 3) {
@@ -659,6 +642,7 @@ async function hourlyMaintenance(env: Env, now: Date): Promise<void> {
     // I una finestra ampla de l'agregat horari, que recupera les hores que
     // haguessin quedat sense agregar (una aturada de lectures, un cron perdut).
     await aggregateHourly(env, now, HOURLY_CATCHUP_HOURS);
+    await aggregateCityHourly(env, now, HOURLY_CATCHUP_HOURS);
     // Els errors caduquen; els canvis de capacitat no, són poques files i
     // documenten com ha evolucionat l'oferta de places.
     await env.DB.prepare("DELETE FROM scrape_errors WHERE ts < ?1")
@@ -706,8 +690,8 @@ export function toCsv(records: OccupancyRecord[]): string {
  * `/api/day/AAAA-MM-DD/series`. No formata cap data: és la manera barata de
  * servir el dia en curs, que el dashboard demana cada minut.
  */
-export function toDaySeries(day: string, rows: readonly ReadingRow[]): DaySeriesResponse {
-  const byParking = new Map<number, DaySeriesParking>();
+export function toDaySeries<S extends string = Slug>(day: string, rows: readonly ReadingRow<S>[]): DaySeriesResponse<S> {
+  const byParking = new Map<number, DaySeriesParking<S>>();
   for (const r of rows) {
     let s = byParking.get(r.parking_id);
     if (!s) byParking.set(r.parking_id, (s = { parking_id: r.parking_id, parking_slug: r.slug, points: [] }));
@@ -729,8 +713,8 @@ export function toDaySeries(day: string, rows: readonly ReadingRow[]): DaySeries
  * captura s'ha reprès a mitja hora) s'hi afegeix, i la llista final es manté
  * ordenada per id de pàrquing, com la de `toDaySeries`.
  */
-export function mergeDaySeries(base: DaySeriesResponse, extra: DaySeriesResponse): DaySeriesResponse {
-  const byParking = new Map<number, DaySeriesParking>();
+export function mergeDaySeries<S extends string = Slug>(base: DaySeriesResponse<S>, extra: DaySeriesResponse<S>): DaySeriesResponse<S> {
+  const byParking = new Map<number, DaySeriesParking<S>>();
   for (const p of base.parkings) byParking.set(p.parking_id, { ...p, points: [...p.points] });
   for (const p of extra.parkings) {
     const cur = byParking.get(p.parking_id);
@@ -745,7 +729,7 @@ interface ResponseOpts {
   maxAge?: number;
 }
 
-function json(data: unknown, { status = 200, maxAge = 60 }: ResponseOpts = {}): Response {
+export function json(data: unknown, { status = 200, maxAge = 60 }: ResponseOpts = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
@@ -756,7 +740,7 @@ function json(data: unknown, { status = 200, maxAge = 60 }: ResponseOpts = {}): 
   });
 }
 
-function csv(body: string | ReadableStream, filename: string, { maxAge = 60 }: ResponseOpts = {}): Response {
+export function csv(body: string | ReadableStream, filename: string, { maxAge = 60 }: ResponseOpts = {}): Response {
   return new Response(body, {
     headers: {
       "Content-Type": "text/csv; charset=utf-8",
@@ -789,7 +773,7 @@ export function monthMirrorUrl(base: string, month: string): string {
  * arriben les capçaleres: el cos d'un mes (~10 MB) es passa al client a mesura
  * que arriba, i tallar-lo a mitges deixaria un CSV truncat.
  */
-async function fetchMirror(url: string): Promise<Response> {
+export async function fetchMirror(url: string): Promise<Response> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
   try {
@@ -818,7 +802,7 @@ async function fetchMirror(url: string): Promise<Response> {
  * serveixen sense tornar a llegir D1. Els cossos grans que passen en streaming
  * (el CSV mensual) no hi entren: `memory: false`.
  */
-async function withCache(
+export async function withCache(
   request: Request,
   canonical: string,
   maxAge: number,
@@ -887,6 +871,19 @@ export function clearMemoryCache(): void {
 }
 
 /**
+ * D'on surten les lectures d'una sèrie de dia: la taula (via `query`, amb la
+ * taula de lectures com a `r`), el prefix de la clau de la cache del tros
+ * tancat, i quant pot arribar tard una lectura (vegeu `LATE_WRITE_GRACE_S`).
+ */
+export interface SeriesSource<S extends string> {
+  prefix: string;
+  graceS: number;
+  query: (env: Env, where: string, binds: (string | number)[]) => Promise<ReadingRow<S>[]>;
+}
+
+const SABA_SOURCE: SeriesSource<Slug> = { prefix: "/api", graceS: LATE_WRITE_GRACE_S, query: queryReadings };
+
+/**
  * Sèrie compacta d'un dia, del dia en curs o de qualsevol dia passat.
  *
  * El dia en curs es demanava sencer a cada fallada de cache: amb un minut de
@@ -921,16 +918,18 @@ export function clearMemoryCache(): void {
  * `cachedUtcOffsetMinutes`. Si no es compleix, o si el dia demanat no és el
  * d'avui, es fa la consulta del dia sencer d'abans.
  */
-export async function daySeries(
+export async function daySeries<S extends string = Slug>(
   request: Request,
   env: Env,
   day: string,
   today: string,
   tz: string,
   nowTs: number,
-): Promise<DaySeriesResponse> {
+  src: SeriesSource<S> = SABA_SOURCE as unknown as SeriesSource<S>,
+): Promise<DaySeriesResponse<S>> {
+  const queryReadings = src.query;
   const hour = Math.floor(nowTs / 3600) * 3600;
-  const cutoff = Math.floor((nowTs - LATE_WRITE_GRACE_S) / 3600) * 3600;
+  const cutoff = Math.floor((nowTs - src.graceS) / 3600) * 3600;
   const liveEnd = hour + 3600; // el tros viu arriba fins al final de l'hora que corre
   const isDay = (ts: number): boolean => localParts(new Date(ts * 1000), tz).local_date === day;
   if (day !== today || !isDay(cutoff) || !isDay(liveEnd - 1)) {
@@ -938,11 +937,11 @@ export async function daySeries(
   }
   // Els dos trossos no depenen l'un de l'altre, així que van alhora: un sol
   // viatge d'anada i tornada a D1 en lloc de dos.
-  let fresh: DaySeriesResponse | undefined;
+  let fresh: DaySeriesResponse<S> | undefined;
   const [closedRes, liveRows] = await Promise.all([
     // El tall és a la clau: cada hora n'estrena una entrada i la d'abans no es
     // consulta mai més, de manera que cap entrada no pot quedar obsoleta.
-    withCache(request, `/api/day/${day}/series?tancat=${cutoff}`, CLOSED_CHUNK_TTL, async () => {
+    withCache(request, `${src.prefix}/day/${day}/series?tancat=${cutoff}`, CLOSED_CHUNK_TTL, async () => {
       // Es guarda tal com es genera: si la cache falla, el tros ja el tenim com
       // a objecte i no cal tornar a interpretar-ne els ~80 kB de JSON a sota.
       fresh = toDaySeries(day, await queryReadings(env, "r.local_date = ?1 AND r.ts < ?2", [day, cutoff]));
@@ -955,7 +954,7 @@ export async function daySeries(
     // servint com a part d'un dia que no li toca.
     queryReadings(env, "r.ts >= ?1 AND r.ts < ?2", [cutoff, liveEnd]),
   ]);
-  const closed = fresh ?? ((await closedRes.json()) as DaySeriesResponse);
+  const closed = fresh ?? ((await closedRes.json()) as DaySeriesResponse<S>);
   return mergeDaySeries(closed, toDaySeries(day, liveRows));
 }
 
@@ -973,6 +972,10 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   const closedBefore = localParts(new Date(Date.now() - 5 * 60_000), tz).local_date;
   const isPast = (day: string) => day < closedBefore;
   const nowTs = Math.floor(Date.now() / 1000);
+
+  if (path.startsWith("/api/city/") || path.startsWith("/data/city/")) {
+    return (await handleCityApi(request, env, { url, tz, today, isPast, nowTs })) ?? json({ error: "no trobat" }, { status: 404 });
+  }
 
   if (path === "/api/parkings") {
     return withCache(request, path, 3600, async () => {
@@ -1258,10 +1261,16 @@ export default {
       ctx.waitUntil(hourlyMaintenance(env, new Date(event.scheduledTime)));
       return;
     }
-    const r = await scrapeAll(env, new Date(event.scheduledTime));
-    const summary = r.outcomes
-      .map((o) => (o.error !== undefined ? `${o.id}:ERR(${o.error})` : `${o.id}:${o.available}/${o.capacity}`))
-      .join(" ");
-    console.log(`scrape ${isoUtc(r.ts)} ${summary}`);
+    // Les dues fonts van alhora i per separat: si una falla, l'altra s'escriu igualment.
+    const now = new Date(event.scheduledTime);
+    const [saba, city] = await Promise.allSettled([scrapeAll(env, now), scrapeCity(env, now)]);
+    if (saba.status === "fulfilled") {
+      const summary = saba.value.outcomes
+        .map((o) => (o.error !== undefined ? `${o.id}:ERR(${o.error})` : `${o.id}:${o.available}/${o.capacity}`))
+        .join(" ");
+      console.log(`scrape ${isoUtc(saba.value.ts)} ${summary}`);
+    } else console.error("scrape saba", errorMessage(saba.reason));
+    if (city.status === "fulfilled") console.log(`scrape city ${city.value.summary}`);
+    else console.error("scrape city", errorMessage(city.reason));
   },
 } satisfies ExportedHandler<Env>;

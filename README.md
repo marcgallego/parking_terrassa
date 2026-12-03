@@ -1,10 +1,30 @@
-# Ocupació dels pàrquings Saba de Terrassa
+# Ocupació dels pàrquings públics de Terrassa
 
-Dataset obert amb l'ocupació, minut a minut, dels tres pàrquings Saba de Terrassa, amb dashboard i API. La captura, les dades i l'API corren a Cloudflare (Workers + D1) i la web es publica a Netlify, sense cap servidor propi.
+Dataset obert amb l'ocupació dels pàrquings públics de Terrassa, amb dashboard i API. La captura, les dades i l'API corren a Cloudflare (Workers + D1) i la web es publica a Netlify, sense cap servidor propi.
 
 **Dashboard i dades**: https://parking-terrassa.netlify.app
 
 L'adreça del Worker, https://parking.terrassa.workers.dev, també respon, però durant els partits de LaLiga pot no carregar des d'Espanya: vegeu [Netlify i els bloquejos de LaLiga](#netlify-i-els-bloquejos-de-laliga).
+
+## Fonts
+
+**Font principal: el servei municipal.** L'Ajuntament de Terrassa publica l'estat dels pàrquings públics de la ciutat a [`emap.terrassa.cat/transitTerrassa/parquings.asmx`](https://emap.terrassa.cat/transitTerrassa/parquings.asmx), el mateix servei que alimenta els rètols de places lliures dels carrers. Se'n fa servir `list?parkings=`, un XML amb tots els pàrquings en una sola petició (n'hi ha altres formats: `geoRSS`, `kml`, `info?codiParquing=N`). Hi surten els tres pàrquings Saba, amb les mateixes places lliures que saba.es, i quatre més:
+
+| codi | slug | Pàrquing | Places | id Saba |
+|---|---|---|---|---|
+| 1 | `sant-leopold` | Sant Leopold | 118 | |
+| 2 | `av-barcelona` | Av. Barcelona | 126 | |
+| 5 | `vapor-gran` | Vapor Gran | 272 | |
+| 7 | `vapor-ventallo` | Vapor Ventalló | 246 | |
+| 8 | `dr-robert` | Dr. Robert | 397 | 53 |
+| 9 | `placa-vella` | Plaça Vella | 283 | 54 |
+| 11 | `raval-de-montserrat` | Raval de Montserrat (Saba Ajuntament-Mercat) | 235 | 55 |
+
+Places a 3 de desembre del 2026; es desen a cada lectura, perquè poden canviar. El servei en llista onze més (Pl. Progrés, Lluís Companys, Vapor Universitari, Segle XXI, Topete…) sense dades: o bé no en dona cap, o bé una mesura de fa mesos amb zero places. Surten a la fitxa (`/api/city/parkings`) i, si algun dia comencen a publicar, la captura els recollirà sense tocar res.
+
+Cada pàrquing porta l'hora de la seva mesura i s'actualitza cada cinc minuts, aproximadament: l'hora avança encara que la xifra no canviï. Per això cada lectura es desa amb aquesta hora, no amb la de la captura, i la mateixa mesura vista diverses vegades (la captura és per minut) es desa un sol cop. Les places totals no coincideixen del tot amb les de saba.es (unes quantes menys al servei municipal); les lliures, sí.
+
+**Font secundària: saba.es.** Les fitxes públiques de [saba.es](https://www.saba.es/ca/parking-terrassa) dels tres pàrquings Saba es capturen cada minut des d'abans de trobar el servei municipal, i en tenen l'historial. Es continuen capturant com a contrast i perquè les pàgines `/` i `/saba` en depenen:
 
 | slug | Pàrquing | Places | id Saba |
 |---|---|---|---|
@@ -12,27 +32,28 @@ L'adreça del Worker, https://parking.terrassa.workers.dev, també respon, però
 | `ajuntament-mercat` | Parking Saba Ajuntament Mercat | 237 | 55 |
 | `dr-robert` | Parking Saba Dr. Robert | 407 | 53 |
 
-Font: fitxes públiques de [saba.es](https://www.saba.es/ca/parking-terrassa), que mostren places totals i disponibles.
-
 ## Arquitectura
 
 ```
-Cron "* * * * *"  ─► Worker: descarrega les 3 fitxes, en parseja l'ocupació ─► D1 (taula readings)
-Cron "7 * * * *"  ─► Worker: agrega les últimes hores ─► D1 (taula hourly)
+Cron "* * * * *"  ─► Worker: servei municipal (list) ─► D1 (city_readings, city_parkings)
+                 └► Worker: descarrega les 3 fitxes de saba.es ─► D1 (readings)
+Cron "7 * * * *"  ─► Worker: agrega les últimes hores ─► D1 (city_hourly, hourly)
 Netlify /            ─► dashboard estàtic (public/)
 Netlify /api/*, /data/* ─► es passen tal com són al Worker
 HTTP /api/*, /data/*  ─► Worker: JSON i CSV des de D1 (cache a la vora)
 HTTP /data/AAAA-MM.csv ─► Worker: passa el CSV mensual de la branca data, sense llegir D1
 HTTP /               ─► Assets estàtics del Worker: la mateixa còpia del dashboard (public/)
-GitHub Action 01:20 UTC ─► branca data: CSV del dia anterior i CSV del mes, concatenat
+GitHub Action 01:20 UTC ─► branca data: CSV del dia anterior i CSV del mes (data/ i data/city/)
 ```
 
 Tot el codi és TypeScript en mode estricte.
 
-- `src/index.ts`: Worker (captura, agregat, API). Wrangler el compila directament.
+- `src/index.ts`: Worker (captura de saba.es, agregat, API, crons). Wrangler el compila directament.
+- `src/city.ts`: captura i API del servei municipal (`/api/city/*`, `/data/city/*`).
+- `src/constants.ts`: constants compartides. Són a part perquè el mòdul principal d'un Worker només pot exportar funcions i handlers: una constant exportada des d'`index.ts` fa que el runtime no arrenqui.
 - `shared/api.ts`: contracte de l'API. L'importen tant el Worker (que el produeix) com el dashboard (que el consumeix), de manera que canviar un camp trenca la compilació en lloc del dashboard en execució.
-- `web/`: dashboard, en dues pàgines. `santroc.ts` és la portada (`/`: «Cal un altre pàrquing al centre?», amb les places lliures a prop del Portal de Sant Roc) i `saba.ts` la dels pàrquings Saba (`/saba`: tiles d'estat, ocupació, patró setmanal, descàrregues). Comparteixen `common.ts` (formats, filtres, tooltip), `charts.ts` (gràfics amb [uPlot](https://github.com/leeoniya/uPlot)), `series.ts`, `api.ts` i `style.css`. `esbuild` ho compila a `public/build/`, amb uPlot en un fragment compartit.
-- `public/`: les dues pàgines HTML (`index.html`, `saba.html`), `_redirects` (`/sant-roc` → `/`) i `datapackage.json`, servits com a assets estàtics, tant per Netlify com pel Worker.
+- `web/`: dashboard, en tres pàgines. `parquings.ts` és la dels pàrquings públics (`/parquings`: resum, mapa, estat de cada pàrquing, evolució i dades obertes), amb el servei municipal. `santroc.ts` és la portada (`/`: «Cal un altre pàrquing al centre?», amb les places lliures a prop del Portal de Sant Roc) i `saba.ts` la dels pàrquings Saba (`/saba`: tiles d'estat, ocupació, patró setmanal, descàrregues). Comparteixen `common.ts` (formats, filtres, tooltip), `charts.ts` (gràfics amb [uPlot](https://github.com/leeoniya/uPlot)), `series.ts`, `api.ts` i `style.css`. `esbuild` ho compila a `public/build/`, amb uPlot en un fragment compartit.
+- `public/`: les tres pàgines HTML (`index.html`, `parquings.html`, `saba.html`), `_redirects` (`/sant-roc` → `/`) i `datapackage.json`, servits com a assets estàtics, tant per Netlify com pel Worker.
 - `netlify.toml`: publicació a Netlify (build i reenviament de `/api/*` i `/data/*` al Worker).
 - `migrations/`: esquema D1.
 - `test/`: proves del Worker amb el runner de Node (`node --test`), sense cap dependència afegida.
@@ -45,6 +66,37 @@ El projecte vol respondre si cal un pàrquing nou al Portal de Sant Roc. Els dos
 Cauteles: les «places disponibles» de Saba potser només compten les de rotació, i l'ocupació mesura oferta, no si el preu expulsa demanda. Els dies especials (Fira Modernista, Festa Major, Nadal) són els que cal mirar amb més atenció.
 
 ## Dades obertes
+
+### Servei municipal (font principal)
+
+CSV amb capçalera, UTF-8, una fila per pàrquing i mesura publicada:
+
+| columna | descripció |
+|---|---|
+| `timestamp_utc` | instant de la mesura que publica l'Ajuntament, en UTC, amb segons |
+| `timestamp_local` | el mateix instant en hora local (Europe/Madrid), ISO 8601 |
+| `parking_code` | codi del pàrquing al servei municipal |
+| `parking_slug` | nom curt del pàrquing, fixat la primera vegada que es va veure |
+| `capacity` | places totals publicades |
+| `available` | places lliures |
+| `occupied` | `capacity - available` |
+| `occupancy_pct` | `100 * occupied / capacity`, una decimal |
+| `status` | estat publicat (per exemple, `LIBRE`) |
+
+| ruta | contingut |
+|---|---|
+| `/data/city/AAAA-MM-DD.csv` | un dia sencer |
+| `/data/city/AAAA-MM.csv` | un mes sencer, muntat cada matinada com `/data/AAAA-MM.csv` |
+| `/api/city/day/AAAA-MM-DD` | un dia en JSON |
+| `/api/city/day/AAAA-MM-DD/series` | el mateix dia agrupat per pàrquing, en la forma de `/api/day/…/series`, amb el codi municipal a `parking_id` |
+| `/api/city/latest` | estat de cada pàrquing de la fitxa (els que no publiquen dades, amb nulls), si la mesura és vigent (`live`, menys de 20 minuts) i les últimes 3 h |
+| `/api/city/hourly?days=7` | agregat horari, fins a 92 dies |
+| `/api/city/parkings` | fitxa: codi, slug, nom, coordenades i id de saba.es si en té |
+| `/api/city/days` | dies amb dades |
+
+Una mesura es desa només si és de les últimes sis hores i té places totals i lliures versemblants: així no entren les mesures de fa mesos dels pàrquings aturats. Si el servei no respon o respon una altra cosa, l'error queda a `/api/status`, amb els primers 1.000 caràcters de la resposta.
+
+### saba.es
 
 CSV amb capçalera, UTF-8, una fila per pàrquing i minut:
 
@@ -73,7 +125,7 @@ Endpoints (CORS obert):
 | `/api/santroc?days=30&threshold=25` | per dia: mínim de places lliures sumant Ajuntament-Mercat i Plaça Vella, hora del mínim i minuts sota el llindar (10, 25 o 50) |
 | `/api/parkings` | fitxa dels pàrquings |
 | `/api/days` | dies amb dades |
-| `/api/status` | estat de la captura: `healthy`, `issues`, minuts des de l'última lectura, lectures d'avui, errors recents i canvis de capacitat. Respon **503** si la captura no va bé. Amb `?totals=1` hi afegeix el total de files (recorre tota la taula) i amb `?html=1`, el tros de pàgina de cada error |
+| `/api/status` | estat de la captura (de totes dues fonts): `healthy`, `issues`, minuts des de l'última lectura de saba.es i del servei municipal (`city_stale_minutes`; avís a partir de 25), lectures d'avui, errors recents i canvis de capacitat. Respon **503** si la captura no va bé. Amb `?totals=1` hi afegeix el total de files (recorre tota la taula) i amb `?html=1`, el tros de pàgina de cada error |
 | `/datapackage.json` | descripció del dataset (Frictionless Data Package) |
 
 Si una captura falla per a un pàrquing, aquell minut no hi ha fila; l'error queda registrat i és visible a `/api/status`. Si la pàgina s'ha arribat a descarregar però no se n'ha sabut llegir l'ocupació, se'n desa un tros (1.000 caràcters al voltant del bloc), consultable amb `/api/status?html=1`: els errors es repeteixen a hores concretes de la matinada, quan ningú no els pot mirar en directe, i sense la pàgina no hi ha manera de saber què va servir saba.es.
@@ -86,13 +138,13 @@ Requisits: Node 18+, compte de Cloudflare (el pla gratuït és suficient).
 npm install
 npx wrangler login                                  # obre el navegador
 npx wrangler d1 create parking-terrassa             # copia el database_id a wrangler.jsonc
-npm run db:migrate                                  # aplica migrations/ a la D1 remota
+npm run db:migrate                                  # aplica migrations/ a la D1 remota (abans de publicar: /api/status llegeix city_readings)
 npm run deploy                                      # typecheck + build + publica Worker, assets i crons
 ```
 
 Al cap d'un minut, `https://parking.<subdomini>.workers.dev/api/status` ha de mostrar la primera lectura. Per veure els logs en directe: `npm run tail`.
 
-Consum aproximat en el pla gratuït: 1.440 invocacions de cron i 4.320 files escrites al dia (límits: 100.000 peticions i 100.000 files escrites).
+Consum aproximat en el pla gratuït: 1.440 invocacions de cron i unes 6.500 files escrites al dia (4.320 de saba.es i unes 2.000 del servei municipal, que desa cada mesura un sol cop) (límits: 100.000 peticions i 100.000 files escrites).
 
 El límit que costa més de respectar és el de lectures: 5 milions de files al dia, i compta per compte, no per base de dades. La despesa està desacoblada del nombre de visites: **totes** les adreces es guarden a la cache de la vora, amb un temps de vida segons el que canvien (un dia per als dies i mesos tancats, un minut per al dia en curs, una hora per al mes en curs, un minut per a `/api/latest`, un quart d'hora per al que es calcula des de `hourly`). Així, una consulta llegeix de D1 un cop per període i no un cop per visitant. El llistat de dies (`/api/days`) es compta a més des de `hourly`, unes seixanta vegades més petita que `readings`.
 
@@ -101,7 +153,7 @@ La cache, però, no acota la despesa tota sola: el que es paga és **les files d
 - el **tancat** (`local_date = dia AND ts < tall`) ja no pot canviar, perquè la captura només escriu el minut en curs. Es guarda a la cache amb el tall a la clau, de manera que es llegeix de D1 un sol cop per hora i l'entrada d'una hora passada no es torna a consultar mai;
 - el **viu** (`tall <= ts < final de l'hora que corre`) és de poc més d'una hora de lectures com a màxim, i va per la clau primària `(ts, parking_id)`, un recorregut de rang, no per l'índex de `local_date`, que hauria de repassar totes les files del dia.
 
-El tall no cau a l'hora en punt sinó cinc minuts enrere (`LATE_WRITE_GRACE_S`), per una lectura que arribi tard: la captura de les 13:59 es pot desar a les 14:00 passades (un cron endarrerit, o el reintent de cinc segons quan saba.es no publica les places lliures). Si el tros tancat de les 14:00 ja s'hagués congelat sense ella, aquell minut no es veuria fins a les 15:00; amb el marge cau dins del tros viu, que es recalcula a cada petició, i es manté el comportament d'abans, que es curava sol en un minut. El marge es paga en files: cada minut que s'allarga el tros viu es rellegeix a cada petició, i per això són cinc minuts i no una hora (que hi afegia unes 260.000 files al dia i per centre de dades).
+El tall no cau a l'hora en punt sinó cinc minuts enrere (`LATE_WRITE_GRACE_S`), per una lectura que arribi tard: la captura de les 13:59 es pot desar a les 14:00 passades (un cron endarrerit, o el reintent de cinc segons quan saba.es no publica les places lliures). Si el tros tancat de les 14:00 ja s'hagués congelat sense ella, aquell minut no es veuria fins a les 15:00; amb el marge cau dins del tros viu, que es recalcula a cada petició, i es manté el comportament d'abans, que es curava sol en un minut. El marge es paga en files: cada minut que s'allarga el tros viu es rellegeix a cada petició, i per això són cinc minuts i no una hora (que hi afegia unes 260.000 files al dia i per centre de dades). `/api/city/day/AAAA-MM-DD/series` fa el mateix amb un marge de quinze minuts: allà la clau és l'hora de la mesura, i el servei municipal la publica uns minuts després de prendre-la. Com que només té una fila per pàrquing cada cinc minuts, el tros viu queda igualment petit.
 
 La unió dels dos és exactament el mateix conjunt de files que la consulta d'abans (`ts < tall` i `ts >= tall` es reparteixen el dia sense solapar-se ni deixar-se res), i `test/day-series-split.test.ts` ho comprova per a cadascun dels 24 talls possibles. El tros viu s'identifica només pel `ts`, cosa que només val si tota l'hora del tall cau dins del mateix dia local; a Europe/Madrid la mitjanit local sempre cau en punt, però `LOCAL_TZ` es pot canviar, així que es comprova als dos extrems de l'hora i, si no es compleix, es torna a la consulta del dia sencer.
 
