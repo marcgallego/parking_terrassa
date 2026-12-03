@@ -553,10 +553,18 @@ async function checkHealth(env: Env, now: Date, { totals = false, html = false }
     env.DB.prepare("SELECT ts, parking_id, expected, observed FROM capacity_changes ORDER BY ts DESC LIMIT 20"),
     env.DB.prepare("SELECT id, capacity FROM parkings"),
   ];
-  stmts.push(env.DB.prepare("SELECT MAX(ts) AS ts FROM city_readings"));
   if (totals) stmts.push(env.DB.prepare("SELECT COUNT(*) AS n FROM readings"));
-  const [lastR, firstR, todayR, errs, caps, fitxa, cityR, totalR] = await env.DB.batch<Record<string, unknown>>(stmts);
-  const cityTs = (cityR?.results[0] as { ts: number | null } | undefined)?.ts ?? null;
+  // El servei municipal va en una consulta a part: si la migració 0005 encara
+  // no s'ha aplicat (el Worker es publica sol en fusionar a main, i la
+  // migració és a mà), l'estat de saba.es s'ha de poder consultar igualment.
+  const [[lastR, firstR, todayR, errs, caps, fitxa, totalR], city] = await Promise.all([
+    env.DB.batch<Record<string, unknown>>(stmts),
+    env.DB.prepare("SELECT MAX(ts) AS ts FROM city_readings")
+      .first<{ ts: number | null }>()
+      .then((r) => ({ ok: true as const, ts: r?.ts ?? null }))
+      .catch((e: unknown) => ({ ok: false as const, ts: null, error: errorMessage(e) })),
+  ]);
+  const cityTs = city.ts;
   const cityStale = cityTs ? Math.max(0, Math.floor((nowTs - cityTs) / 60)) : null;
   const l = {
     ts: (lastR?.results[0] as { ts: number | null } | undefined)?.ts ?? null,
@@ -571,7 +579,8 @@ async function checkHealth(env: Env, now: Date, { totals = false, html = false }
   const issues: string[] = [];
   if (staleMinutes === null) issues.push("encara no hi ha cap lectura");
   else if (staleMinutes >= STALE_ALERT_MINUTES) issues.push(`fa ${staleMinutes} minuts que no s'escriu cap lectura`);
-  if (cityStale === null) issues.push("encara no hi ha cap lectura del servei municipal");
+  if (!city.ok) issues.push(`no es pot llegir city_readings (cal aplicar la migració 0005?): ${city.error}`);
+  else if (cityStale === null) issues.push("encara no hi ha cap lectura del servei municipal");
   else if (cityStale >= CITY_STALE_ALERT_MINUTES) issues.push(`fa ${cityStale} minuts que el servei municipal no publica cap lectura nova`);
   const lastHourErrors = recent.filter((e) => e.ts >= nowTs - 3600).length;
   if (lastHourErrors > 0) issues.push(`${lastHourErrors} error(s) de captura a l'última hora`);
