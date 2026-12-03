@@ -1,8 +1,8 @@
 {
   "profile": "tabular-data-package",
-  "name": "parking-saba-terrassa",
-  "title": "Ocupació dels pàrquings Saba de Terrassa",
-  "description": "Sèrie temporal amb resolució d'1 minut de places totals i disponibles dels tres pàrquings Saba de Terrassa (Plaça Vella, Ajuntament-Mercat i Dr. Robert), obtinguda de les fitxes públiques de saba.es. Els fitxers diaris (/data/AAAA-MM-DD.csv) es generen sota demanda; els mensuals (/data/AAAA-MM.csv) es munten cada matinada concatenant els diaris, de manera que el del mes en curs arriba fins a l'última còpia (normalment, el dia anterior). Totes dues formes tenen les mateixes columnes.",
+  "name": "parking-terrassa",
+  "title": "Ocupació dels pàrquings públics de Terrassa",
+  "description": "Dues sèries temporals de places totals i lliures dels pàrquings de Terrassa. La principal (city-occupancy, /data/city/AAAA-MM-DD.csv) surt del servei de l'Ajuntament de Terrassa que alimenta els rètols de places lliures: tots els pàrquings que en publiquen dades, una fila per mesura (cada cinc minuts, aproximadament), amb l'hora que dona el servei. La segona (occupancy, /data/AAAA-MM-DD.csv) surt de les fitxes públiques de saba.es: els tres pàrquings Saba (Plaça Vella, Ajuntament-Mercat i Dr. Robert), una fila per minut de captura; és la que té l'historial més llarg. Els fitxers diaris es generen sota demanda; els mensuals (/data/AAAA-MM.csv, /data/city/AAAA-MM.csv) es munten cada matinada concatenant els diaris, de manera que el del mes en curs arriba fins a l'última còpia (normalment, el dia anterior).",
   "licenses": [
     {
       "name": "CC-BY-4.0",
@@ -14,6 +14,10 @@
     {
       "title": "Codi font i documentació",
       "path": "https://github.com/marcgallego/parking_terrassa"
+    },
+    {
+      "title": "Ajuntament de Terrassa - Estat dels pàrquings públics",
+      "path": "https://emap.terrassa.cat/transitTerrassa/parquings.asmx"
     },
     {
       "title": "Saba Infraestructures - Parking Saba Plaça Vella",
@@ -30,8 +34,75 @@
   ],
   "resources": [
     {
+      "name": "city-occupancy",
+      "title": "Ocupació per mesura (servei municipal)",
+      "path": "data/city/{AAAA-MM-DD}.csv",
+      "format": "csv",
+      "mediatype": "text/csv",
+      "encoding": "utf-8",
+      "dialect": {
+        "delimiter": ",",
+        "header": true,
+        "lineTerminator": "\n"
+      },
+      "schema": {
+        "fields": [
+          {
+            "name": "timestamp_utc",
+            "type": "datetime",
+            "format": "%Y-%m-%dT%H:%M:%SZ",
+            "description": "Instant de la mesura que publica l'Ajuntament, en UTC, amb segons."
+          },
+          {
+            "name": "timestamp_local",
+            "type": "string",
+            "description": "El mateix instant en hora local (Europe/Madrid), ISO 8601 amb desplaçament."
+          },
+          {
+            "name": "parking_code",
+            "type": "integer",
+            "description": "Codi del pàrquing al servei municipal (vegeu /api/city/parkings). 8, 9 i 11 són els pàrquings Saba 53, 54 i 55."
+          },
+          {
+            "name": "parking_slug",
+            "type": "string",
+            "description": "Nom curt del pàrquing, fixat la primera vegada que es va veure."
+          },
+          {
+            "name": "capacity",
+            "type": "integer",
+            "description": "Places totals publicades en aquella mesura."
+          },
+          {
+            "name": "available",
+            "type": "integer",
+            "description": "Places lliures."
+          },
+          {
+            "name": "occupied",
+            "type": "integer",
+            "description": "capacity - available."
+          },
+          {
+            "name": "occupancy_pct",
+            "type": "number",
+            "description": "100 * occupied / capacity, arrodonit a una decimal."
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "description": "Estat publicat (per exemple, LIBRE)."
+          }
+        ],
+        "primaryKey": [
+          "timestamp_utc",
+          "parking_code"
+        ]
+      }
+    },
+    {
       "name": "occupancy",
-      "title": "Ocupació per minut",
+      "title": "Ocupació per minut (saba.es)",
       "path": "data/{AAAA-MM-DD}.csv",
       "format": "csv",
       "mediatype": "text/csv",
@@ -98,6 +169,14 @@
       "format": "json",
       "mediatype": "application/json",
       "description": "Identificador, nom, URL d'origen, capacitat i coordenades de cada pàrquing."
+    },
+    {
+      "name": "city-parkings",
+      "title": "Fitxa dels pàrquings (servei municipal)",
+      "path": "api/city/parkings",
+      "format": "json",
+      "mediatype": "application/json",
+      "description": "Codi, nom, coordenades i equivalència amb saba.es de cada pàrquing que llista el servei municipal, tant si en publica dades com si no."
     }
   ],
   "homepage": "https://parking-terrassa.netlify.app"

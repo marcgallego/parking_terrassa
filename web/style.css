@@ -12,6 +12,11 @@
   --series-1: #2a78d6;   /* Plaça Vella */
   --series-2: #c08600;   /* Ajuntament-Mercat */
   --series-3: #1baf7a;   /* Dr. Robert */
+  /* La resta de pàrquings del servei municipal (/parquings), en l'ordre de la llegenda. */
+  --city-1: #ee7fac;     /* Sant Leopold */
+  --city-2: #f2a600;     /* Av. Barcelona */
+  --city-3: #00b894;     /* Vapor Gran */
+  --city-4: #6a4ce2;     /* Vapor Ventalló */
   --seq-stops: #fdf2b8, #fed873, #feb54b, #fb8437, #ee5122, #d3212f, #a30b3b, #6e0538;
   --seq-lo: #fdf2b8;
   --meter-track: #e6eef9;
@@ -33,6 +38,7 @@
     --series-1: #3987e5;
     --series-2: #e0a838;
     --series-3: #199e70;
+    --city-1: #e24d8b; --city-2: #d28e05; --city-3: #00a888; --city-4: #9887ef;
     --seq-stops: #3b1063, #6a1a76, #93227b, #bb3175, #dd4a6a, #f26d5b, #fb9a63, #fdc98a;
     --seq-lo: #3b1063;
     --meter-track: #26313f;
@@ -48,6 +54,7 @@
   --surface-0: #111110; --surface-1: #1a1a19; --line: #2e2e2c; --grid: #262624;
   --text-primary: #ffffff; --text-secondary: #c3c2b7; --text-muted: #8f8e88;
   --series-1: #3987e5; --series-2: #e0a838; --series-3: #199e70;
+  --city-1: #e24d8b; --city-2: #d28e05; --city-3: #00a888; --city-4: #9887ef;
   --seq-stops: #3b1063, #6a1a76, #93227b, #bb3175, #dd4a6a, #f26d5b, #fb9a63, #fdc98a; --seq-lo: #3b1063; --meter-track: #26313f;
   --good: #35b535; --bad: #e66767; --chip-on: #ffffff; --chip-on-text: #0b0b0b;
 }
@@ -172,6 +179,21 @@ footer { color: var(--text-muted); font-size: 0.85rem; margin-top: 24px; padding
 .prose p, .prose ul { max-width: 72ch; color: var(--text-secondary); }
 .prose ul { padding-left: 1.2em; }
 .prose li + li { margin-top: 4px; }
+
+/* ----- pàrquings públics (/parquings) ----- */
+.badge { margin-left: auto; font-size: 0.72rem; font-weight: 600; color: var(--text-secondary); border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; }
+.map { width: 100%; }
+.map svg { display: block; max-width: 100%; height: auto; }
+.map .lbl { font-size: var(--lbl, 15px); font-weight: 600; fill: var(--text-primary); paint-order: stroke; stroke: var(--surface-1); stroke-width: 3px; }
+.map .val { font-size: var(--val, 13px); fill: var(--text-secondary); font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--surface-1); stroke-width: 3px; }
+.filters.metric { margin: 0 0 10px; }
+.map .num { font-size: 12px; font-weight: 700; fill: #fff; pointer-events: none; }
+.map-key { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 0.85rem; color: var(--text-secondary); }
+.map-key:empty { display: none; }
+.map-key b { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--text-secondary); color: var(--surface-1); font-size: 0.72rem; margin-right: 4px; }
+.map .off { fill: var(--surface-1); stroke: var(--text-muted); stroke-width: 2; }
+.map .pin { cursor: default; }
+ul.plain { margin: 6px 0 0; padding-left: 1.2em; color: var(--text-secondary); columns: 2 220px; }
 
 /* ----- taules i dades ----- */
 details.tbl { margin-top: 10px; font-size: 0.85rem; }

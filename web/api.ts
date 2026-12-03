@@ -7,6 +7,12 @@
 
 export type {
   CapacityChange,
+  CityDaySeriesResponse,
+  CityHourlyRecord,
+  CityLatestParking,
+  CityLatestResponse,
+  CityParkingInfo,
+  CityRecord,
   DayCount,
   DaySeriesParking,
   DaySeriesResponse,

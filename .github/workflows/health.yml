@@ -1,5 +1,5 @@
 # Vigila que la captura segueixi viva. /api/status respon 503 si fa massa estona
-# que no s'escriu cap lectura, si hi ha errors de captura recents o si la
+# que no s'escriu cap lectura (de saba.es o del servei municipal), si hi ha errors de captura recents o si la
 # capacitat publicada per saba.es ha canviat. Comprova també que la web pública
 # de Netlify respongui. Si falla, GitHub envia un avís.
 name: Salut de la captura
@@ -48,6 +48,10 @@ jobs:
           fail=0
           if ! curl -fsS --retry 2 --max-time 30 -o index.html "$PUBLIC_URL/" || ! grep -q 'build/santroc.js' index.html; then
             echo "::error::$PUBLIC_URL/ no serveix el dashboard"
+            fail=1
+          fi
+          if ! curl -fsS --retry 2 --max-time 30 -o parquings.html "$PUBLIC_URL/parquings" || ! grep -q 'build/parquings.js' parquings.html; then
+            echo "::error::$PUBLIC_URL/parquings no serveix la pàgina dels pàrquings públics"
             fail=1
           fi
           if ! curl -fsS --retry 2 --max-time 30 -o parkings.json "$PUBLIC_URL/api/parkings" || ! jq -e 'length > 0' parkings.json > /dev/null; then
