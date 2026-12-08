@@ -51,7 +51,6 @@ const dayCache = new Map<string, DayData>();
 let interval: Interval = "dia";
 let day = initialDay();
 
-const names = SANT_ROC.map((s) => NAMES[s]).join(" + ");
 const fmtMinute = (s: number): string => atSec(fmtTime, s);
 const fmtFree = (v: number): string => (Number.isInteger(v) ? String(v) : pct1(v));
 /** Migdia d'un dia AAAA-MM-DD, en segons Unix: prou lluny de les vores per formatar-lo. */
@@ -274,8 +273,8 @@ function renderControls(): void {
     ? (day === t ? "Avui, dades minut a minut" : `${atSec(fmtDate, noon(day))}, dades minut a minut`)
     : `Últims ${interval} dies, dades hora a hora`;
   $("#sr-chart-hint").textContent = interval === "dia"
-    ? `Places lliures entre tots dos pàrquings i de cadascun. La línia vermella marca el llindar de ${THRESHOLD} places lliures, que es compara amb el total.`
-    : `Mitjana de places lliures per hora. El mínim de cada hora surt a l'etiqueta del cursor: suma el mínim de cada pàrquing, de manera que és una cota prudent. La línia vermella marca el llindar de ${THRESHOLD} places lliures.`;
+    ? `Places lliures. La línia vermella marca ${THRESHOLD}.`
+    : `Mitjana per hora; el mínim surt en passar-hi el cursor. La línia vermella marca ${THRESHOLD}.`;
 }
 
 function syncUrl(): void {
@@ -333,7 +332,7 @@ function renderPeriod(): void {
   const xs = list.map((d) => zonedMidnight(d.day) + 12 * 3600);
   const byX = new Map(list.map((d, i) => [xs[i] ?? 0, d]));
   const yMax = Math.max(t * 2, ...list.map((d) => d.min_free)) * 1.1;
-  $("#sr-daily-hint").textContent = `Cada barra és el moment del dia amb menys places lliures sumant ${names}. En vermell, els dies que han baixat de ${t}. ${list.length} dies complets analitzats. Fes clic en una barra per veure aquell dia minut a minut.`;
+  $("#sr-daily-hint").textContent = `El moment de cada dia amb menys places lliures. En vermell, per sota de ${t}. Clica una barra per veure el dia.`;
   mount($("#sr-daily"), {
     data: [xs, list.map((d) => (d.min_free < t ? null : d.min_free)), list.map((d) => (d.min_free < t ? d.min_free : null))],
     empty: "Encara no hi ha dies complets",
